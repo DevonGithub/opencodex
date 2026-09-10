@@ -1,3 +1,5 @@
+
+
 import { randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -13,6 +15,7 @@ import { commandCodeReasoningEfforts, refreshCommandCodeReasoningEfforts } from 
 import { identifyRoutedModel } from "./identity";
 import { buildNonOpenAIToolCatalogNudgeForTools } from "./tool-catalog-nudge";
 import { parseDataUrl } from "./image";
+import { KiroThinkingParser } from "./kiro-thinking";
 
 // Retain the short ids emitted by the first local integration. New requests use the live catalog's
 // provider-native IDs directly; this map is compatibility-only and is not a model fallback list.
@@ -497,6 +500,7 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
         ...(parsed.context.systemPrompt ?? []),
         ...(toolNudge ? [toolNudge] : []),
         ...(choiceInstruction ? [choiceInstruction] : []),
+        
       ].join("\n\n"), parsed.modelId);
       const reasoningEffort = supportedCommandCodeEffort(provider, parsed.modelId, parsed.options.reasoning);
       const body = {
@@ -560,73 +564,77 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
     },
     async *parseStream(response: Response, budget: TranslatorBudget): AsyncGenerator<AdapterEvent> {
       let sawFinish = false;
-      for await (const event of ndjson(response, budget)) {
-        switch (event.type) {
-          case "text-delta": if (typeof event.text === "string") yield { type: "text_delta", text: event.text }; break;
-          case "reasoning-delta": if (typeof event.text === "string") yield { type: "thinking_delta", thinking: event.text }; break;
-          case "tool-call": {
-            const id = typeof event.toolCallId === "string" ? event.toolCallId : randomUUID();
-            const name = typeof event.toolName === "string" ? event.toolName : "tool";
-            const input = event.input ?? event.args ?? {};
-            const argumentsText = typeof input === "string" ? input : JSON.stringify(input);
-            yield { type: "tool_call_start", id, name };
-            budget.openCall(id);
-            try {
-              const reservation = budget.reserveTransient(new TextEncoder().encode(argumentsText).byteLength, { kind: "tool_args", callId: id });
-              reservation.commitRetained();
-              yield { type: "tool_call_delta", arguments: argumentsText };
-              yield { type: "tool_call_end" };
-            } finally {
-              budget.closeCall(id);
-            }
-            break;
-          }
-          case "finish-step":
-          case "finish": {
-            // Both events are terminal on the current wire; streams commonly carry both, so
-            // only the first one emits the done. finish-step carries `usage`; finish may carry
-            // `totalUsage` (current flows) or `usage`.
-            if (sawFinish) break;
-            sawFinish = true;
-            const usageValue = event.totalUsage ?? event.usage;
-            const stopReason = typeof event.rawFinishReason === "string" ? event.rawFinishReason : typeof event.finishReason === "string" ? event.finishReason : undefined;
-            // The AI SDK's `error` finish reason means the generation failed upstream, not that it
-            // stopped. Reporting it as a `done` left the bridge to infer failure from a stop-reason
-            // string, which either read as a clean completion or (once classified) mislabelled an
-            // upstream error as a content filter and rejected it from the replay cache for the
-            // wrong reason.
-            if (stopReason === "error") {
-              // Keep the usage: a failed turn still consumed tokens, and dropping it makes the
-              // turn look free in accounting and reports zeros to the client.
-              yield {
-                type: "error",
-                message: "Command Code upstream ended the turn with finishReason \"error\"",
-                status: 502,
-                errorType: "upstream_error",
-                usage: usage(usageValue),
-              };
+      const thinking = new KiroThinkingParser(budget);
+      try {
+        for await (const event of ndjson(response, budget)) {
+          switch (event.type) {
+            case "text-delta": {
+              if (typeof event.text === "string") {
+                for (const contentEvent of thinking.feed(event.text)) {
+                  yield contentEvent;
+                }
+              }
               break;
             }
-            yield { type: "done", usage: usage(usageValue), stopReason };
-            break;
-          }
-          case "error": {
-            const message = eventError(event.error);
-            if (isMissingToolResultError(message)) {
-              // Provider-side tool-result validation: the request carried an assistant tool
-              // call the upstream refused to accept. This is not a network/stream stall; the
-              // proxy normally prevents it by pairing every call, so flag it distinctly.
-              yield { type: "error", message, status: 502, errorType: "upstream_error", code: "missing_tool_result" };
-            } else {
-              yield { type: "error", message, status: 502 };
+            case "reasoning-delta": if (typeof event.text === "string") yield { type: "thinking_delta", thinking: event.text }; break;
+            case "tool-call": {
+              for (const contentEvent of thinking.flush()) {
+                yield contentEvent;
+              }
+              const id = typeof event.toolCallId === "string" ? event.toolCallId : randomUUID();
+              const name = typeof event.toolName === "string" ? event.toolName : "tool";
+              const input = event.input ?? event.args ?? {};
+              const argumentsText = typeof input === "string" ? input : JSON.stringify(input);
+              yield { type: "tool_call_start", id, name };
+              budget.openCall(id);
+              try {
+                const reservation = budget.reserveTransient(new TextEncoder().encode(argumentsText).byteLength, { kind: "tool_args", callId: id });
+                reservation.commitRetained();
+                yield { type: "tool_call_delta", arguments: argumentsText };
+                yield { type: "tool_call_end" };
+              } finally {
+                budget.closeCall(id);
+              }
+              break;
             }
-            break;
+            case "finish-step":
+            case "finish": {
+              if (sawFinish) break;
+              sawFinish = true;
+              for (const contentEvent of thinking.flush()) yield contentEvent;
+              const usageValue = event.totalUsage ?? event.usage;
+              const stopReason = typeof event.rawFinishReason === "string" ? event.rawFinishReason : typeof event.finishReason === "string" ? event.finishReason : undefined;
+              if (stopReason === "error") {
+                yield {
+                  type: "error",
+                  message: 'Command Code upstream ended the turn with finishReason "error"',
+                  status: 502,
+                  errorType: "upstream_error",
+                  usage: usage(usageValue),
+                };
+                break;
+              }
+              yield { type: "done", usage: usage(usageValue), stopReason };
+              break;
+            }
+            case "error": {
+              const message = eventError(event.error);
+              if (isMissingToolResultError(message)) {
+                yield { type: "error", message, status: 502, errorType: "upstream_error", code: "missing_tool_result" };
+              } else {
+                yield { type: "error", message, status: 502 };
+              }
+              break;
+            }
           }
         }
+        if (!sawFinish) {
+          for (const contentEvent of thinking.flush()) yield contentEvent;
+          yield { type: "done", usage: undefined, stopReason: undefined };
+        }
+      } finally {
+        thinking.dispose();
       }
-      // A stream that ends without a finish event still needs a terminal done so the
-      // server does not wait on an adapter that silently stopped emitting.
-      if (!sawFinish) yield { type: "done", usage: undefined, stopReason: undefined };
     },
     async parseResponse(response: Response, budget: TranslatorBudget): Promise<AdapterEvent[]> {
       const events: AdapterEvent[] = [];
